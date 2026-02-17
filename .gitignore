@@ -4,6 +4,8 @@ __pycache__/
 
 # Generated exports
 Export/*.txt
+Source/*.pdf
+Source_test/*.pdf
 
 # OS/editor noise
 .DS_Store

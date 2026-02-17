@@ -9,6 +9,7 @@ import argparse
 import re
 import shutil
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Iterable, List, Sequence
 
@@ -31,6 +32,7 @@ except Exception:  # pragma: no cover - optional at runtime
 
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".doc"}
+ABBREVIATIONS = ("nr", "no", "art", "pct", "alin", "cpv", "etc")
 
 
 def parse_args() -> argparse.Namespace:
@@ -78,8 +80,18 @@ def next_available_txt_path(export_dir: Path, stem: str) -> Path:
 
 def is_heading_like(line: str) -> bool:
     text = line.strip()
+    normalized = normalize_text_key(text)
     if not text:
         return False
+    if "caiet de sarcini" in normalized:
+        return True
+    if (
+        normalized.startswith("privind ")
+        and "acordului cadru" in normalized
+        and "asigur" in normalized
+        and not re.search(r"[.!?]$", text)
+    ):
+        return True
     if len(text) <= 4:
         return True
     if re.match(r"^(nr\.?|no\.?)\s*[:\-]?\s*[\w./-]+$", text.lower()):
