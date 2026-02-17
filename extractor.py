@@ -6,9 +6,12 @@ TextAtomizer: extract clean, sentence-level text from PDF and Word files.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Iterable, List, Sequence
@@ -23,16 +26,9 @@ except Exception:  # pragma: no cover - optional at runtime
     pytesseract = None
     Image = None
 
-try:
-    import numpy as np
-    from rapidocr_onnxruntime import RapidOCR
-except Exception:  # pragma: no cover - optional at runtime
-    np = None
-    RapidOCR = None
-
-
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".doc"}
 ABBREVIATIONS = ("nr", "no", "art", "pct", "alin", "cpv", "etc")
+_RAPIDOCR_AVAILABLE: bool | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,7 +57,25 @@ def parse_args() -> argparse.Namespace:
         "--min-pdf-text-chars",
         type=int,
         default=80,
-        help="If extracted PDF text chars are below this, OCR is used. Default: 80",
+        help=(
+            "In auto OCR mode, OCR runs only when extracted PDF text chars are below this "
+            "threshold and no sentences were parsed. Default: 80"
+        ),
+    )
+    parser.add_argument(
+        "--ocr-mode",
+        choices=("auto", "off", "always"),
+        default="auto",
+        help=(
+            "OCR mode: auto (only when direct PDF text is weak), "
+            "off (never OCR), always (always try OCR). Default: auto"
+        ),
+    )
+    parser.add_argument(
+        "--ocr-timeout-sec",
+        type=int,
+        default=45,
+        help="Timeout for each OCR backend attempt in seconds. Default: 45",
     )
     return parser.parse_args()
 
@@ -76,6 +90,13 @@ def next_available_txt_path(export_dir: Path, stem: str) -> Path:
         if not candidate.exists():
             return candidate
         index += 1
+
+
+def normalize_text_key(text: str) -> str:
+    lowered = text.lower()
+    decomposed = unicodedata.normalize("NFKD", lowered)
+    ascii_only = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_only).strip()
 
 
 def is_heading_like(line: str) -> bool:
@@ -304,68 +325,155 @@ def extract_pdf_with_ocr_tesseract(path: Path, ocr_lang: str) -> List[str]:
     return lines
 
 
-def extract_pdf_with_ocr_rapidocr(path: Path) -> List[str]:
-    if RapidOCR is None or np is None:
-        raise RuntimeError("rapidocr-onnxruntime is not available.")
-    engine = RapidOCR()
-    lines: List[str] = []
-    with fitz.open(path) as doc:
-        for page in doc:
-            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-            # RapidOCR accepts numpy arrays in BGR/RGB.
-            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-            result, _ = engine(arr)
-            if not result:
-                continue
-            for item in result:
-                # item format: [box_points, text, confidence]
-                if len(item) >= 2 and isinstance(item[1], str):
-                    lines.append(item[1])
-    return lines
+def extract_pdf_with_ocr_rapidocr(path: Path, timeout_sec: int) -> List[str]:
+    script = """
+import json
+import sys
+import fitz
+import numpy as np
+from rapidocr_onnxruntime import RapidOCR
+
+pdf_path = sys.argv[1]
+out_path = sys.argv[2]
+engine = RapidOCR()
+lines = []
+
+with fitz.open(pdf_path) as doc:
+    for page in doc:
+        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        result, _ = engine(arr)
+        if not result:
+            continue
+        for item in result:
+            if len(item) >= 2 and isinstance(item[1], str):
+                lines.append(item[1])
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(lines, f, ensure_ascii=False)
+"""
+
+    with tempfile.NamedTemporaryFile(prefix="rapidocr_", suffix=".json", delete=False) as tmp:
+        output_path = Path(tmp.name)
+
+    try:
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-c", script, str(path), str(output_path)],
+                capture_output=True,
+                text=True,
+                timeout=max(1, timeout_sec),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"rapidocr timed out after {timeout_sec}s") from exc
+
+        if completed.returncode != 0:
+            stderr = completed.stderr.strip()
+            summary = stderr[-500:] if stderr else "rapidocr subprocess failed without stderr."
+            raise RuntimeError(summary)
+
+        if not output_path.exists():
+            return []
+        payload = output_path.read_text(encoding="utf-8").strip()
+    finally:
+        output_path.unlink(missing_ok=True)
+
+    if not payload:
+        return []
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("rapidocr returned invalid JSON payload.") from exc
+
+    return [line.strip() for line in data if isinstance(line, str) and line.strip()]
 
 
-def extract_pdf_with_ocr(path: Path, ocr_lang: str) -> List[str]:
+def is_rapidocr_available(check_timeout_sec: int = 8) -> bool:
+    global _RAPIDOCR_AVAILABLE
+    if _RAPIDOCR_AVAILABLE is not None:
+        return _RAPIDOCR_AVAILABLE
+
+    check_script = "from rapidocr_onnxruntime import RapidOCR; print('ok')"
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", check_script],
+            capture_output=True,
+            text=True,
+            timeout=max(1, check_timeout_sec),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _RAPIDOCR_AVAILABLE = False
+        return False
+
+    _RAPIDOCR_AVAILABLE = completed.returncode == 0
+    return _RAPIDOCR_AVAILABLE
+
+
+def extract_pdf_with_ocr(path: Path, ocr_lang: str, ocr_timeout_sec: int) -> List[str]:
     errors: List[str] = []
-    for backend in (
-        lambda: extract_pdf_with_ocr_tesseract(path, ocr_lang),
-        lambda: extract_pdf_with_ocr_rapidocr(path),
-    ):
+    backends = [("tesseract", lambda: extract_pdf_with_ocr_tesseract(path, ocr_lang))]
+    if is_rapidocr_available():
+        backends.append(("rapidocr", lambda: extract_pdf_with_ocr_rapidocr(path, timeout_sec=ocr_timeout_sec)))
+    else:
+        errors.append("rapidocr: backend unavailable or unstable in this environment.")
+
+    for backend_name, backend in backends:
         try:
             lines = backend()
-            if lines:
-                return lines
         except Exception as exc:
-            errors.append(str(exc))
+            errors.append(f"{backend_name}: {exc}")
+            continue
+        if lines:
+            return lines
     raise RuntimeError("All OCR backends failed: " + " | ".join(errors))
 
 
-def extract_pdf_sentences(path: Path, ocr_lang: str, min_pdf_text_chars: int) -> List[str]:
+def should_run_ocr(
+    direct_text_chars: int, direct_sentence_count: int, min_pdf_text_chars: int, ocr_mode: str
+) -> bool:
+    if ocr_mode == "off":
+        return False
+    if ocr_mode == "always":
+        return True
+    return direct_text_chars < max(0, min_pdf_text_chars) and direct_sentence_count == 0
+
+
+def extract_pdf_sentences(
+    path: Path, ocr_lang: str, min_pdf_text_chars: int, ocr_mode: str, ocr_timeout_sec: int
+) -> List[str]:
     direct_lines = extract_pdf_lines_direct(path)
     direct_text_chars = sum(len(line) for line in direct_lines)
     direct_sentences = normalize_and_filter_sentences(direct_lines)
 
-    if direct_text_chars >= min_pdf_text_chars:
+    if not should_run_ocr(direct_text_chars, len(direct_sentences), min_pdf_text_chars, ocr_mode):
         return direct_sentences
 
-    # If direct extraction is weak, try OCR.
+    # If direct extraction is weak (or OCR is forced), try OCR.
     try:
-        ocr_lines = extract_pdf_with_ocr(path, ocr_lang)
+        ocr_lines = extract_pdf_with_ocr(path, ocr_lang=ocr_lang, ocr_timeout_sec=ocr_timeout_sec)
         ocr_sentences = normalize_and_filter_sentences(ocr_lines)
         if ocr_sentences:
             return ocr_sentences
     except Exception as exc:
-        if direct_sentences:
-            print(f"[WARN] OCR unavailable for '{path.name}', using direct extraction: {exc}")
-            return direct_sentences
-        raise
+        print(f"[WARN] OCR failed for '{path.name}', using direct extraction: {exc}")
 
     return direct_sentences
 
 
-def extract_sentences(file_path: Path, ocr_lang: str, min_pdf_text_chars: int) -> List[str]:
+def extract_sentences(
+    file_path: Path, ocr_lang: str, min_pdf_text_chars: int, ocr_mode: str, ocr_timeout_sec: int
+) -> List[str]:
     suffix = file_path.suffix.lower()
     if suffix == ".pdf":
-        return extract_pdf_sentences(file_path, ocr_lang=ocr_lang, min_pdf_text_chars=min_pdf_text_chars)
+        return extract_pdf_sentences(
+            file_path,
+            ocr_lang=ocr_lang,
+            min_pdf_text_chars=min_pdf_text_chars,
+            ocr_mode=ocr_mode,
+            ocr_timeout_sec=ocr_timeout_sec,
+        )
     if suffix == ".docx":
         return extract_docx_sentences(file_path)
     if suffix == ".doc":
@@ -405,7 +513,11 @@ def main() -> int:
     for src in source_files:
         try:
             sentences = extract_sentences(
-                src, ocr_lang=args.ocr_lang, min_pdf_text_chars=args.min_pdf_text_chars
+                src,
+                ocr_lang=args.ocr_lang,
+                min_pdf_text_chars=args.min_pdf_text_chars,
+                ocr_mode=args.ocr_mode,
+                ocr_timeout_sec=args.ocr_timeout_sec,
             )
             out_path = next_available_txt_path(export_dir, src.stem)
             write_sentences(out_path, sentences)

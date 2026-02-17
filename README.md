@@ -32,10 +32,16 @@ If `Export/<name>.txt` already exists, it creates `Export/<name>_1.txt`, then `_
 
 For PDFs:
 - the tool first attempts direct text extraction;
-- if extracted text is too small (default threshold: 80 characters), it runs OCR;
+- default OCR mode is `auto`, which runs OCR only when:
+  - extracted text is below the threshold (`--min-pdf-text-chars`, default `80`), and
+  - no sentences were parsed from direct extraction;
 - OCR backend order:
   - `tesseract` (if installed),
-  - `rapidocr-onnxruntime` fallback (Python package backend).
+  - `rapidocr-onnxruntime` fallback (only if backend health check passes).
+
+Additional OCR controls:
+- `--ocr-mode auto|off|always` (default: `auto`)
+- `--ocr-timeout-sec <seconds>` per OCR backend attempt (default: `45`)
 
 Default OCR languages: `ron+eng` (Romanian + English).
 
@@ -92,6 +98,12 @@ Adjust OCR trigger threshold:
 
 ```powershell
 python extractor.py --min-pdf-text-chars 120
+```
+
+Disable OCR completely:
+
+```powershell
+python extractor.py --ocr-mode off
 ```
 
 ## Project structure
